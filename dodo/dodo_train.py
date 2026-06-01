@@ -1,5 +1,6 @@
 import argparse
 import os
+import math
 import pickle
 import shutil
 from importlib import metadata
@@ -125,7 +126,8 @@ def get_cfgs():
    "reward_scales": {
 
     # motion (dominant but controlled)
-        "forward_progress": 5.0,
+        #"forward_progress": 2.0,
+        "tracking_lin_vel": 5.0,
         "tracking_ang_vel": 0.5,
 
         # stability (NOW IMPORTANT)
@@ -147,9 +149,9 @@ def get_cfgs():
     }
     command_cfg = {
         "num_commands": 3,
-        "lin_vel_x_range": [0.5, 0.5],
-        "lin_vel_y_range": [0, 0],
-        "ang_vel_range": [0, 0],
+        "lin_vel_x_range": [-0.5, 0.5],
+        "lin_vel_y_range": [-0.5, 0.5],
+        "ang_vel_range": [-math.pi, math.pi],
     }
 
     return env_cfg, obs_cfg, reward_cfg, command_cfg

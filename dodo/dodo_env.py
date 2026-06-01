@@ -6,6 +6,8 @@ from tensordict import TensorDict
 import genesis as gs
 from genesis.utils.geom import quat_to_xyz, transform_by_quat, inv_quat, transform_quat_by_quat
 
+from genesis.ext.pyrender.overlay import ImGuiOverlayPlugin
+
 
 def gs_rand(lower, upper, batch_shape):
     assert lower.shape == upper.shape
@@ -19,6 +21,7 @@ class DodoEnv:
         self.cfg = env_cfg
         self.num_commands = command_cfg["num_commands"]
         self.device = gs.device
+        self.eval_mode = False
 
         self.simulate_action_latency = True  # there is a 1 step latency on real robot
         self.dt = 0.02  # control frequency on real robot is 50hz
@@ -31,6 +34,9 @@ class DodoEnv:
 
         self.obs_scales: dict[str, float] = obs_cfg["obs_scales"]
         self.reward_scales: dict[str, float] = reward_cfg["reward_scales"]
+        self.use_manual_command = False
+        self.manual_command = torch.zeros((3,), dtype=gs.tc_float, device=gs.device)
+        self.commands = torch.zeros((self.num_envs, self.num_commands), dtype=gs.tc_float, device=gs.device)
 
         # create scene
         self.scene = gs.Scene(
@@ -41,8 +47,6 @@ class DodoEnv:
             rigid_options=gs.options.RigidOptions(
                 enable_self_collision=False,
                 tolerance=1e-5,
-                # For this locomotion policy, there are usually no more than 20 collision pairs. Setting a low value
-                # can save memory. Violating this condition will raise an exception.
                 max_collision_pairs=20,
             ),
             viewer_options=gs.options.ViewerOptions(
@@ -50,6 +54,7 @@ class DodoEnv:
                 camera_lookat=(0.0, 0.0, 0.5),
                 camera_fov=40,
                 max_FPS=int(1.0 / self.dt),
+                #enable_gui=True
             ),
             vis_options=gs.options.VisOptions(rendered_envs_idx=[0]),
             show_viewer=show_viewer,
@@ -74,7 +79,52 @@ class DodoEnv:
         )
 
         # build
+
         self.scene.build(n_envs=num_envs)
+
+        def command_panel(imgui):
+            imgui.text("Dodo Command Control")
+
+            changed, v = imgui.slider_float(
+                "Forward velocity",
+                float(self.manual_command[0].item()),
+                -1.0,
+                1.0
+            )
+            if changed:
+                self.manual_command[0] = v
+
+            changed, v = imgui.slider_float(
+                "Lateral velocity",
+                float(self.manual_command[1].item()),
+                -1.0,
+                1.0
+            )
+            if changed:
+                self.manual_command[1] = v
+
+            changed, v = imgui.slider_float(
+                "Yaw rate",
+                float(self.manual_command[2].item()),
+                -2.0,
+                2.0
+            )
+            if changed:
+                self.manual_command[2] = v
+
+            if imgui.button("Enable manual control"):
+                self.use_manual_command = True
+
+            if imgui.button("Disable manual control"):
+                self.use_manual_command = False
+
+            if imgui.button("Reset commands"):
+                self.manual_command.zero_()
+
+        plugin = ImGuiOverlayPlugin()
+        plugin.register_panel(command_panel)
+        self.scene.viewer.add_plugin(plugin)
+
         print("==== JOINTS ====")
         for j in self.robot.joints:
             print(j.name, j.dof_start)
@@ -168,10 +218,6 @@ class DodoEnv:
         q_y = quat[:, 2]
         q_z = quat[:, 3]
 
-        # inverse rotation (world -> body)
-        # v' = q⁻¹ * v * q
-        # optimized form:
-
         t = 2.0 * torch.cross(quat[:, 1:], vec, dim=1)
 
         v_body = vec + q_w.unsqueeze(1) * t + torch.cross(quat[:, 1:], t, dim=1)
@@ -216,8 +262,10 @@ class DodoEnv:
             self.rew_buf += rew
             self.episode_sums[name] += rew
 
-        # resample commands
-        self._resample_commands(self.episode_length_buf % int(self.env_cfg["resampling_time_s"] / self.dt) == 0)
+        if self.use_manual_command:
+            self.commands[:] = self.manual_command
+        else:
+            self._resample_commands(self.episode_length_buf % int(self.env_cfg["resampling_time_s"] / self.dt) == 0)
 
         # check termination and reset
         self.reset_buf = self.episode_length_buf > self.max_episode_length
@@ -290,7 +338,6 @@ class DodoEnv:
             else:
                 value.masked_fill_(envs_idx, 0.0)
 
-        # random sample command upon reset
         self._resample_commands(envs_idx)
 
     def _update_observation(self):
@@ -312,21 +359,13 @@ class DodoEnv:
         return self.get_observations()
 
     # ------------ reward functions----------------
-    # ------------ reward functions----------------
-
-    # ------------ reward functions ----------------
 
     # -------------------------------
     # Tracking rewards
     # -------------------------------
 
     def _reward_tracking_lin_vel(self):
-        vel = self.base_lin_vel[:, :2]
-
-        forward = self._quat_to_forward(self.base_quat)[:, :2]
-        forward = forward / (torch.norm(forward, dim=1, keepdim=True) + 1e-6)
-
-        forward_speed = torch.sum(vel * forward, dim=1)
+        forward_speed = self.base_lin_vel[:, 0]
 
         error = self.commands[:, 0] - forward_speed
         return torch.exp(-2.0 * error**2)
@@ -401,10 +440,6 @@ class DodoEnv:
         return 0.05 * torch.ones(self.num_envs, device=self.device)
 
 
-    # -------------------------------
-    # OPTIONAL: heading alignment (HIGHLY RECOMMENDED)
-    # -------------------------------
-
     def _quat_to_forward(self, quat):
     # quat: (N, 4) in [w, x, y, z]
         qw, qx, qy, qz = quat[:, 0], quat[:, 1], quat[:, 2], quat[:, 3]
@@ -418,17 +453,12 @@ class DodoEnv:
 
 
     def _reward_heading_alignment(self):
-        # robot forward direction in world frame
         forward = self._quat_to_forward(self.base_quat)
 
-        # desired direction from command (xy plane)
-        cmd = self.commands[:, :2]
+        # yaw error in radians
+        yaw_error = torch.atan2(forward[:, 1], forward[:, 0])
 
-        cmd_norm = torch.norm(cmd, dim=1, keepdim=True) + 1e-6
-        desired = torch.cat([cmd / cmd_norm, torch.zeros_like(cmd[:, :1])], dim=1)
-
-        # cosine similarity (stable shaping signal)
-        return torch.sum(forward * desired, dim=1)
+        return torch.exp(-8.0 * yaw_error**2)
     
     def _reward_upright_velocity(self):
         # penalize horizontal angular velocity during motion
